@@ -1,0 +1,1363 @@
+extends Node3D
+
+var state := "menu" # menu, loading, playing, over
+var player: CharacterBody3D
+var camera: Camera3D
+var menu_cam: Camera3D
+var load_cam: Camera3D
+
+# --- Модель рук и оружия от первого лица (AK-47) ---
+var view_hands: Node3D
+var view_gun: Node3D
+var muzzle_point: Node3D
+var flash_light: OmniLight3D
+var flash_mesh: MeshInstance3D
+var recoil_offset := Vector3.ZERO
+var recoil_rot := Vector3.ZERO
+var bob_time := 0.0
+var sway := Vector2.ZERO
+var reload_timer := 0.0
+var reloading := false
+var land_dip := 0.0
+var was_on_floor := true
+
+# --- Игрок ---
+var yaw := 0.0
+var pitch := 0.0
+var hp := 100
+var armor := 100
+var ammo := 30
+var reserve := 90
+var money := 16000
+var has_bomb := true
+
+# --- Раунды ---
+var round_num := 1
+var total_rounds := 8
+var score_ct := 0
+var score_t := 0
+var round_time := 105.0
+var current_time := 105.0
+var bomb_planted := false
+var bomb_timer := 0.0
+var last_shot := 0.0
+var round_active := false
+var loading_progress := 0.0
+var load_angle := 0.0
+
+# --- UI ---
+var menu_ui: Control
+var loading_ui: Control
+var hud_ui: Control
+var end_ui: Control
+var load_bar: ColorRect
+var timer_label: Label
+var score_label: Label
+var round_label: Label
+var hp_label: Label
+var ammo_label: Label
+var money_label: Label
+var loc_label: Label
+var bomb_hint: Label
+var planted_label: Label
+var end_title: Label
+var end_score: Label
+var minimap_player_dot: ColorRect
+var crosshair_parts: Array = []
+
+# --- Touch ---
+var move_vec := Vector2.ZERO
+var look_vec := Vector2.ZERO
+var move_id := -1
+var look_id := -1
+var move_origin := Vector2.ZERO
+
+# --- Сцена ---
+var menu_ct: Node3D
+var world_root: Node3D
+var bomb_node: Node3D
+var bots: Array = []
+
+func _ready():
+	build_sky_and_light()
+	build_menu_scene()
+	build_dust2_world()
+	setup_player()
+	setup_ui()
+	show_state("menu")
+
+# ============================================================
+#  ЯРКИЙ ДЕНЬ (Dust 2)
+# ============================================================
+func build_sky_and_light():
+	var env = WorldEnvironment.new()
+	var e = Environment.new()
+	e.background_mode = Environment.BG_SKY
+	var sky = Sky.new()
+	var skym = ProceduralSkyMaterial.new()
+	skym.sky_top_color = Color(0.35, 0.62, 0.95)
+	skym.sky_horizon_color = Color(0.98, 0.9, 0.75)
+	skym.ground_bottom_color = Color(0.72, 0.64, 0.5)
+	skym.ground_horizon_color = Color(0.95, 0.88, 0.74)
+	skym.sun_angle_max = 8.0
+	skym.sun_curve = 0.08
+	sky.sky_material = skym
+	e.sky = sky
+
+	e.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	e.ambient_light_color = Color(0.95, 0.92, 0.85)
+	e.ambient_light_energy = 1.15
+	e.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	e.tonemap_exposure = 1.15
+	e.fog_enabled = true
+	e.fog_light_color = Color(0.93, 0.87, 0.74)
+	e.fog_density = 0.0025
+	e.fog_sky_affect = 0.25
+	e.glow_enabled = true
+	e.glow_intensity = 0.35
+	env.environment = e
+	add_child(env)
+
+	var sun = DirectionalLight3D.new()
+	sun.rotation_degrees = Vector3(-52, -38, 0)
+	sun.light_color = Color(1.0, 0.96, 0.85)
+	sun.light_energy = 1.65
+	sun.shadow_enabled = true
+	sun.directional_shadow_max_distance = 120.0
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	add_child(sun)
+
+# ============================================================
+#  МАТЕРИАЛЫ
+# ============================================================
+func make_sand_tex(base: Color, accent: Color) -> ImageTexture:
+	var img = Image.create(128, 128, false, Image.FORMAT_RGB8)
+	for y in 128:
+		for x in 128:
+			var n = sin(x * 0.18) * cos(y * 0.18) * 0.03
+			var c = base.lightened(n)
+			if ((x / 16) + (y / 16)) % 2 == 0:
+				c = c.lerp(accent, 0.07)
+			if x % 32 == 0 or y % 32 == 0:
+				c = c.darkened(0.08)
+			img.set_pixel(x, y, c)
+	return ImageTexture.create_from_image(img)
+
+func make_sand_mat(base: Color, accent: Color) -> StandardMaterial3D:
+	var m = StandardMaterial3D.new()
+	m.albedo_texture = make_sand_tex(base, accent)
+	m.uv1_scale = Vector3(2.5, 2.5, 2.5)
+	m.roughness = 0.92
+	return m
+
+func make_mat(c: Color) -> StandardMaterial3D:
+	var m = StandardMaterial3D.new()
+	m.albedo_color = c
+	m.roughness = 0.9
+	return m
+
+func make_wood_mat() -> StandardMaterial3D:
+	var m = StandardMaterial3D.new()
+	var img = Image.create(64, 64, false, Image.FORMAT_RGB8)
+	for y in 64:
+		for x in 64:
+			var v = sin(y * 0.55) * 0.05 + sin(x * 0.2) * 0.03
+			var c = Color(0.55, 0.28, 0.12).lightened(v)
+			img.set_pixel(x, y, c)
+	m.albedo_texture = ImageTexture.create_from_image(img)
+	m.roughness = 0.7
+	return m
+
+func add_box(parent: Node3D, pos: Vector3, size: Vector3, mat: Material, collide := true) -> MeshInstance3D:
+	var m = MeshInstance3D.new()
+	var bm = BoxMesh.new()
+	bm.size = size
+	m.mesh = bm
+	m.material_override = mat
+	m.position = pos
+	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	if collide:
+		var body = StaticBody3D.new()
+		body.position = pos
+		var col = CollisionShape3D.new()
+		var bs = BoxShape3D.new()
+		bs.size = size
+		col.shape = bs
+		body.add_child(m)
+		parent.add_child(body)
+	else:
+		parent.add_child(m)
+	return m
+
+# ============================================================
+#  МЕНЮ
+# ============================================================
+func build_menu_scene():
+	var mw = Node3D.new()
+	mw.name = "MenuWorld"
+	add_child(mw)
+
+	var sand = make_sand_mat(Color(0.88, 0.78, 0.62), Color(0.76, 0.66, 0.5))
+	var wall_o = make_sand_mat(Color(0.86, 0.64, 0.42), Color(0.72, 0.5, 0.32))
+	var wall_b = make_sand_mat(Color(0.83, 0.72, 0.56), Color(0.7, 0.58, 0.42))
+
+	add_box(mw, Vector3(0, -0.5, -6), Vector3(40, 1, 30), sand, false)
+	add_box(mw, Vector3(0, 4.5, -13), Vector3(28, 9, 1.2), wall_o, false)
+	add_box(mw, Vector3(-12.5, 4.5, -4), Vector3(1.2, 9, 18), wall_b, false)
+	add_box(mw, Vector3(12.5, 4.5, -4), Vector3(1.2, 9, 18), wall_o, false)
+	add_box(mw, Vector3(0, 7.2, -12.3), Vector3(27, 0.9, 0.1), make_mat(Color(0.22, 0.45, 0.75)), false)
+	add_box(mw, Vector3(0, 3.1, -12.3), Vector3(27, 0.8, 0.1), make_mat(Color(0.85, 0.62, 0.25)), false)
+	add_box(mw, Vector3(6.2, 0.9, -8.5), Vector3(2.2, 1.8, 2.2), make_mat(Color(0.72, 0.68, 0.62)), false)
+	add_box(mw, Vector3(6.2, 2.0, -8.5), Vector3(2.6, 0.25, 2.6), make_mat(Color(0.55, 0.48, 0.4)), false)
+
+	var pot = MeshInstance3D.new()
+	var cyl = CylinderMesh.new()
+	cyl.top_radius = 0.7; cyl.bottom_radius = 0.5; cyl.height = 1.0
+	pot.mesh = cyl
+	pot.position = Vector3(4.2, 0.5, -7.8)
+	pot.material_override = make_mat(Color(0.62, 0.28, 0.22))
+	mw.add_child(pot)
+
+	menu_ct = create_ct_model(Vector3(0, 0, -5), 1.25)
+	mw.add_child(menu_ct)
+	menu_ct.rotation_degrees = Vector3(0, 18, 0)
+
+	menu_cam = Camera3D.new()
+	menu_cam.position = Vector3(0.4, 2.1, 2.6)
+	menu_cam.fov = 48
+	mw.add_child(menu_cam)
+	menu_cam.look_at(Vector3(0, 1.85, -5))
+
+	load_cam = Camera3D.new()
+	load_cam.fov = 62
+	add_child(load_cam)
+
+# ============================================================
+#  DUST 2
+# ============================================================
+func build_dust2_world():
+	world_root = Node3D.new()
+	world_root.name = "Dust2"
+	add_child(world_root)
+
+	var sand = make_sand_mat(Color(0.88, 0.79, 0.64), Color(0.77, 0.67, 0.52))
+	var wall_o = make_sand_mat(Color(0.87, 0.65, 0.43), Color(0.73, 0.51, 0.33))
+	var wall_b = make_sand_mat(Color(0.84, 0.73, 0.57), Color(0.71, 0.59, 0.43))
+	var wall_d = make_sand_mat(Color(0.76, 0.63, 0.46), Color(0.62, 0.5, 0.36))
+	var crate = make_sand_mat(Color(0.58, 0.46, 0.3), Color(0.47, 0.36, 0.22))
+	var road = make_mat(Color(0.68, 0.66, 0.62))
+
+	var ground = StaticBody3D.new()
+	var gm = MeshInstance3D.new()
+	var pm = PlaneMesh.new()
+	pm.size = Vector2(220, 220)
+	gm.mesh = pm
+	gm.material_override = sand
+	ground.add_child(gm)
+	var gcol = CollisionShape3D.new()
+	gcol.shape = WorldBoundaryShape3D.new()
+	ground.add_child(gcol)
+	world_root.add_child(ground)
+
+	add_box(world_root, Vector3(45, 0.02, 15), Vector3(22, 0.04, 58), road, false)
+	add_box(world_root, Vector3(0, 0.02, 78), Vector3(60, 0.04, 18), road, false)
+
+	add_box(world_root, Vector3(0, 6, -75), Vector3(150, 12, 4), wall_o)
+	add_box(world_root, Vector3(0, 6, 95), Vector3(150, 12, 4), wall_d)
+	add_box(world_root, Vector3(-75, 6, 10), Vector3(4, 12, 170), wall_b)
+	add_box(world_root, Vector3(75, 6, 10), Vector3(4, 12, 170), wall_o)
+
+	# T spawn
+	add_box(world_root, Vector3(-20, 5, 60), Vector3(24, 10, 3), wall_d)
+	add_box(world_root, Vector3(20, 5, 60), Vector3(24, 10, 3), wall_d)
+	add_box(world_root, Vector3(-34, 5, 68), Vector3(3, 10, 16), wall_d)
+	add_box(world_root, Vector3(34, 5, 68), Vector3(3, 10, 16), wall_d)
+
+	# Mid
+	add_box(world_root, Vector3(-8, 5, 40), Vector3(16, 10, 3), wall_b)
+	add_box(world_root, Vector3(8, 5, 40), Vector3(16, 10, 3), wall_b)
+	add_box(world_root, Vector3(0, 7, 40), Vector3(6, 4, 3), wall_b)
+	add_box(world_root, Vector3(-12, 1.5, 30), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(12, 1.5, 24), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(22, 0.8, 28), Vector3(10, 1.6, 14), wall_b)
+
+	# Long A
+	add_box(world_root, Vector3(30, 5, 30), Vector3(3, 10, 45), wall_o)
+	add_box(world_root, Vector3(65, 5, 15), Vector3(3, 10, 60), wall_o)
+	add_box(world_root, Vector3(26, 5, 12), Vector3(3, 10, 20), wall_b)
+	add_box(world_root, Vector3(38, 1.2, 22), Vector3(5, 2.4, 5), crate)
+	add_box(world_root, Vector3(52, 1.2, 8), Vector3(4, 2.4, 8), crate)
+
+	# Машина
+	var car = Node3D.new()
+	car.position = Vector3(46, 0, 14)
+	car.rotation_degrees = Vector3(0, 8, 0)
+	add_box(car, Vector3(0, 0.75, 0), Vector3(4.2, 0.85, 1.8), make_mat(Color(0.93, 0.74, 0.16)), false)
+	add_box(car, Vector3(-0.2, 1.4, 0), Vector3(2.2, 0.65, 1.65), make_mat(Color(0.88, 0.68, 0.14)), false)
+	add_box(car, Vector3(-0.2, 1.45, 0.02), Vector3(2.0, 0.5, 1.72), make_mat(Color(0.28, 0.38, 0.48)), false)
+	var wmat = make_mat(Color(0.08, 0.08, 0.08))
+	for wx in [-1.35, 1.35]:
+		for wz in [-0.95, 0.95]:
+			var wheel = MeshInstance3D.new()
+			var wc = CylinderMesh.new()
+			wc.top_radius = 0.36; wc.bottom_radius = 0.36; wc.height = 0.25
+			wheel.mesh = wc
+			wheel.rotation_degrees = Vector3(90, 0, 0)
+			wheel.position = Vector3(wx, 0.36, wz)
+			wheel.material_override = wmat
+			car.add_child(wheel)
+	world_root.add_child(car)
+
+	# Точка A
+	add_box(world_root, Vector3(48, 5, -70), Vector3(45, 10, 3), wall_o)
+	add_box(world_root, Vector3(66, 5, -48), Vector3(3, 10, 45), wall_o)
+	add_box(world_root, Vector3(32, 5, -48), Vector3(3, 10, 35), wall_o)
+	add_box(world_root, Vector3(48, 1.5, -46), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(51.5, 1.5, -46), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(49.7, 4.5, -46), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(58, 1.5, -56), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(40, 1.5, -58), Vector3(3, 3, 3), crate)
+	var siteA = MeshInstance3D.new()
+	var cyl = CylinderMesh.new()
+	cyl.top_radius = 7.0; cyl.bottom_radius = 7.0; cyl.height = 0.06
+	siteA.mesh = cyl
+	var smat = StandardMaterial3D.new()
+	smat.albedo_color = Color(1.0, 0.28, 0.18, 0.38)
+	smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	siteA.material_override = smat
+	siteA.position = Vector3(48, 0.05, -46)
+	world_root.add_child(siteA)
+
+	var sign_a = Label3D.new()
+	sign_a.text = "A"
+	sign_a.font_size = 120
+	sign_a.pixel_size = 0.012
+	sign_a.modulate = Color(0.95, 0.25, 0.2)
+	sign_a.position = Vector3(36, 4.5, -32)
+	sign_a.rotation_degrees = Vector3(0, 35, 0)
+	world_root.add_child(sign_a)
+
+	# Туннели B
+	add_box(world_root, Vector3(-32, 5, 22), Vector3(3, 10, 40), wall_b)
+	add_box(world_root, Vector3(-65, 5, -20), Vector3(3, 10, 70), wall_b)
+	add_box(world_root, Vector3(-50, 5, -55), Vector3(32, 10, 3), wall_o)
+	add_box(world_root, Vector3(-48, 6, 5), Vector3(34, 2, 16), wall_d)
+	add_box(world_root, Vector3(-42, 1.5, -10), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(-52, 1.5, -22), Vector3(3, 3, 3), crate)
+
+	add_box(world_root, Vector3(-48, 1.5, -50), Vector3(3, 3, 3), crate)
+	add_box(world_root, Vector3(-56, 1.5, -50), Vector3(3, 3, 3), crate)
+	var siteB = MeshInstance3D.new()
+	var cylB = CylinderMesh.new()
+	cylB.top_radius = 6.0; cylB.bottom_radius = 6.0; cylB.height = 0.06
+	siteB.mesh = cylB
+	var smatB = StandardMaterial3D.new()
+	smatB.albedo_color = Color(1.0, 0.28, 0.18, 0.32)
+	smatB.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	siteB.material_override = smatB
+	siteB.position = Vector3(-48, 0.05, -46)
+	world_root.add_child(siteB)
+
+	add_palm(world_root, Vector3(22, 0, 42))
+	add_palm(world_root, Vector3(-10, 0, -5))
+	add_palm(world_root, Vector3(60, 0, 30))
+	add_box(world_root, Vector3(41, 4, 8), Vector3(0.25, 8, 0.25), make_mat(Color(0.55, 0.5, 0.42)))
+
+	# --- Боты (спецназ) с анимацией ---
+	spawn_bot(Vector3(52, 0, -54), -140)
+	spawn_bot(Vector3(-6, 0, 24), 200)
+	spawn_bot(Vector3(38, 0, -38), 160)
+
+func spawn_bot(pos: Vector3, rot_y_deg: float):
+	var bot = create_ct_model(pos, 1.0)
+	bot.rotation_degrees = Vector3(0, rot_y_deg, 0)
+	world_root.add_child(bot)
+
+	# Добавляем лёгкие узлы для анимации (голова / руки / торс)
+	var anim = {
+		"node": bot,
+		"t": randf() * 10.0,
+		"phase": randf() * PI * 2.0,
+		"flinch": 0.0,
+		"base_rot": rot_y_deg,
+		"alive": true,
+		"fall": 0.0,
+		"origin": bot.position
+	}
+	bot.set_meta("anim", anim)
+	bots.append(bot)
+
+func add_palm(parent: Node3D, pos: Vector3):
+	var palm = Node3D.new()
+	palm.position = pos
+	var trunk = MeshInstance3D.new()
+	var tc = CylinderMesh.new()
+	tc.top_radius = 0.18; tc.bottom_radius = 0.26; tc.height = 5.0
+	trunk.mesh = tc
+	trunk.position.y = 2.5
+	trunk.material_override = make_mat(Color(0.52, 0.42, 0.3))
+	palm.add_child(trunk)
+	var leaf_mat = make_mat(Color(0.25, 0.55, 0.2))
+	for i in 7:
+		var leaf = MeshInstance3D.new()
+		var lb = BoxMesh.new()
+		lb.size = Vector3(0.18, 0.06, 2.4)
+		leaf.mesh = lb
+		leaf.position = Vector3(0, 5.0, 0)
+		leaf.rotation_degrees = Vector3(15 + i * 6, i * 51, 0)
+		leaf.translate_object_local(Vector3(0, 0, 1.1))
+		leaf.material_override = leaf_mat
+		palm.add_child(leaf)
+	parent.add_child(palm)
+
+# ============================================================
+#  МОДЕЛЬ СПЕЦНАЗА
+# ============================================================
+func create_ct_model(pos: Vector3, sc := 1.0) -> Node3D:
+	var root = Node3D.new()
+	root.position = pos
+	root.scale = Vector3(sc, sc, sc)
+
+	var skin = make_mat(Color(0.83, 0.65, 0.45))
+	var uniform = make_mat(Color(0.16, 0.22, 0.3))
+	var vest = make_mat(Color(0.12, 0.14, 0.16))
+	var gun = make_mat(Color(0.1, 0.1, 0.1))
+	var mask = make_mat(Color(0.08, 0.08, 0.09))
+	var lens = StandardMaterial3D.new()
+	lens.albedo_color = Color(0.05, 0.12, 0.18)
+	lens.metallic = 0.6
+	lens.roughness = 0.1
+
+	# Ноги (root -> legs)
+	var legs = Node3D.new()
+	legs.name = "Legs"
+	root.add_child(legs)
+	add_box(legs, Vector3(-0.24, 0.55, 0), Vector3(0.34, 1.1, 0.36), uniform, false)
+	add_box(legs, Vector3(0.24, 0.55, 0), Vector3(0.34, 1.1, 0.36), uniform, false)
+	add_box(legs, Vector3(-0.24, 0.65, 0.18), Vector3(0.3, 0.35, 0.12), vest, false)
+	add_box(legs, Vector3(0.24, 0.65, 0.18), Vector3(0.3, 0.35, 0.12), vest, false)
+	add_box(legs, Vector3(-0.24, 0.14, 0.12), Vector3(0.38, 0.28, 0.58), vest, false)
+	add_box(legs, Vector3(0.24, 0.14, 0.12), Vector3(0.38, 0.28, 0.58), vest, false)
+
+	# Торс
+	var torso = Node3D.new()
+	torso.name = "Torso"
+	root.add_child(torso)
+	add_box(torso, Vector3(0, 1.65, 0), Vector3(0.84, 1.12, 0.46), uniform, false)
+	add_box(torso, Vector3(0, 1.7, 0), Vector3(0.92, 0.92, 0.52), vest, false)
+	add_box(torso, Vector3(-0.22, 1.32, 0.28), Vector3(0.2, 0.25, 0.12), vest, false)
+	add_box(torso, Vector3(0.0, 1.32, 0.28), Vector3(0.2, 0.25, 0.12), vest, false)
+	add_box(torso, Vector3(0.22, 1.32, 0.28), Vector3(0.2, 0.25, 0.12), vest, false)
+
+	# Руки
+	add_box(torso, Vector3(-0.62, 1.72, 0.05), Vector3(0.28, 0.95, 0.3), uniform, false)
+	add_box(torso, Vector3(0.62, 1.72, 0.25), Vector3(0.28, 0.95, 0.3), uniform, false)
+	add_box(torso, Vector3(-0.62, 1.15, 0.08), Vector3(0.3, 0.25, 0.32), vest, false)
+	add_box(torso, Vector3(0.62, 1.15, 0.28), Vector3(0.3, 0.25, 0.32), vest, false)
+
+	# Голова
+	var head = Node3D.new()
+	head.name = "Head"
+	head.position = Vector3(0, 2.4, 0)
+	torso.add_child(head)
+	add_box(head, Vector3(0, 0.2, 0), Vector3(0.48, 0.52, 0.48), skin, false)
+	var helmet = MeshInstance3D.new()
+	var sph = SphereMesh.new()
+	sph.radius = 0.36; sph.height = 0.72
+	helmet.mesh = sph
+	helmet.material_override = uniform
+	helmet.position = Vector3(0, 0.42, 0)
+	head.add_child(helmet)
+
+	add_box(head, Vector3(0, 0.22, 0.24), Vector3(0.44, 0.36, 0.2), mask, false)
+	for sx in [-0.13, 0.13]:
+		var l = MeshInstance3D.new()
+		var cs = CylinderMesh.new()
+		cs.top_radius = 0.1; cs.bottom_radius = 0.1; cs.height = 0.08
+		l.mesh = cs
+		l.material_override = lens
+		l.rotation_degrees = Vector3(90, 0, 0)
+		l.position = Vector3(sx, 0.28, 0.36)
+		head.add_child(l)
+	var flt = MeshInstance3D.new()
+	var fcs = CylinderMesh.new()
+	fcs.top_radius = 0.09; fcs.bottom_radius = 0.09; fcs.height = 0.18
+	flt.mesh = fcs
+	flt.material_override = make_mat(Color(0.15, 0.3, 0.45))
+	flt.rotation_degrees = Vector3(20, 0, 0)
+	flt.position = Vector3(0.24, 0.1, 0.3)
+	head.add_child(flt)
+
+	# AK-47 у бота (в руках)
+	var ak = Node3D.new()
+	ak.position = Vector3(0.35, 1.5, 0.7)
+	torso.add_child(ak)
+	build_ak_model(ak, 1.0, false)
+
+	return root
+
+# ============================================================
+#  МОДЕЛЬ AK-47 (используется и в руках игрока, и у ботов)
+# ============================================================
+func build_ak_model(parent: Node3D, scale_mul: float, detailed: bool) -> Node3D:
+	var metal = make_mat(Color(0.12, 0.12, 0.13))
+	var metal_dark = make_mat(Color(0.06, 0.06, 0.07))
+	var wood = make_wood_mat()
+	var mag_mat = make_mat(Color(0.18, 0.16, 0.14))
+
+	var root = Node3D.new()
+	root.scale = Vector3.ONE * scale_mul
+	parent.add_child(root)
+
+	# Ресивер
+	add_box(root, Vector3(0, 0, 0), Vector3(0.13, 0.18, 0.56), metal, false)
+	# Крышка ресивера (верх)
+	add_box(root, Vector3(0, 0.11, -0.05), Vector3(0.1, 0.06, 0.42), metal_dark, false)
+	# Деревянное цевьё
+	add_box(root, Vector3(0, -0.01, -0.38), Vector3(0.11, 0.13, 0.32), wood, false)
+	# Газовая трубка над цевьём
+	var gas = MeshInstance3D.new()
+	var gc = CylinderMesh.new()
+	gc.top_radius = 0.025; gc.bottom_radius = 0.025; gc.height = 0.36
+	gas.mesh = gc
+	gas.rotation_degrees = Vector3(90, 0, 0)
+	gas.position = Vector3(0, 0.08, -0.38)
+	gas.material_override = metal_dark
+	root.add_child(gas)
+	# Ствол
+	var barrel = MeshInstance3D.new()
+	var bc = CylinderMesh.new()
+	bc.top_radius = 0.022; bc.bottom_radius = 0.022; bc.height = 0.45
+	barrel.mesh = bc
+	barrel.rotation_degrees = Vector3(90, 0, 0)
+	barrel.position = Vector3(0, 0.02, -0.74)
+	barrel.material_override = metal_dark
+	root.add_child(barrel)
+	# Муфта / дульный тормоз
+	var muzzle = MeshInstance3D.new()
+	var mc = CylinderMesh.new()
+	mc.top_radius = 0.038; mc.bottom_radius = 0.038; mc.height = 0.14
+	muzzle.mesh = mc
+	muzzle.rotation_degrees = Vector3(90, 0, 0)
+	muzzle.position = Vector3(0, 0.02, -0.96)
+	muzzle.material_override = metal_dark
+	root.add_child(muzzle)
+	# Деревянный приклад
+	var stock = add_box(root, Vector3(0, -0.02, 0.42), Vector3(0.12, 0.18, 0.36), wood, false)
+	stock.rotation_degrees = Vector3(-8, 0, 0)
+	# Пистолетная рукоятка
+	var grip = add_box(root, Vector3(0, -0.22, 0.2), Vector3(0.09, 0.26, 0.14), wood, false)
+	grip.rotation_degrees = Vector3(-18, 0, 0)
+	# Спусковая скоба
+	add_box(root, Vector3(0, -0.12, 0.1), Vector3(0.07, 0.09, 0.16), metal_dark, false)
+	# Изогнутый магазин (2 сегмента)
+	var m1 = add_box(root, Vector3(0, -0.22, -0.1), Vector3(0.09, 0.28, 0.16), mag_mat, false)
+	m1.rotation_degrees = Vector3(10, 0, 0)
+	var m2 = add_box(root, Vector3(0, -0.45, -0.17), Vector3(0.085, 0.22, 0.15), mag_mat, false)
+	m2.rotation_degrees = Vector3(28, 0, 0)
+	# Мушка и целик
+	add_box(root, Vector3(0, 0.12, -0.86), Vector3(0.025, 0.09, 0.04), metal_dark, false)
+	add_box(root, Vector3(0, 0.13, 0.05), Vector3(0.05, 0.07, 0.05), metal_dark, false)
+
+	if detailed:
+		# Мелкие детали для вида от первого лица
+		add_box(root, Vector3(0, 0.16, -0.2), Vector3(0.04, 0.04, 0.08), metal_dark, false)
+		add_box(root, Vector3(0.065, 0.02, 0.12), Vector3(0.02, 0.06, 0.08), metal_dark, false)
+
+	return root
+
+# ============================================================
+#  ИГРОК + AK-47 ОТ ПЕРВОГО ЛИЦА
+# ============================================================
+func setup_player():
+	player = CharacterBody3D.new()
+	player.position = Vector3(0, 1.0, 80)
+	var col = CollisionShape3D.new()
+	var cap = CapsuleShape3D.new()
+	cap.radius = 0.4; cap.height = 1.8
+	col.shape = cap
+	player.add_child(col)
+
+	camera = Camera3D.new()
+	camera.position = Vector3(0, 0.65, 0)
+	camera.fov = 86
+	camera.near = 0.05
+	player.add_child(camera)
+	add_child(player)
+
+	view_hands = Node3D.new()
+	camera.add_child(view_hands)
+	build_first_person_view()
+
+func build_first_person_view():
+	var glove_mat = make_mat(Color(0.06, 0.06, 0.07))
+	var glove_hi = make_mat(Color(0.11, 0.11, 0.13))
+	var sleeve_mat = make_mat(Color(0.28, 0.2, 0.14))
+	var skin_mat = make_mat(Color(0.82, 0.64, 0.44))
+
+	view_gun = Node3D.new()
+	view_gun.position = Vector3(0.28, -0.3, -0.55)
+	view_hands.add_child(view_gun)
+
+	# --- AK-47 (детализированная) ---
+	var ak = build_ak_model(view_gun, 1.35, true)
+	# Магазин чуть крупнее для читаемости в FPS
+	ak.position = Vector3(-0.1, 0, 0)
+
+	# Точка дула (для вспышки)
+	muzzle_point = Node3D.new()
+	muzzle_point.position = Vector3(-0.1, 0.03, -1.32)
+	view_gun.add_child(muzzle_point)
+
+	# --- ПРАВАЯ РУКА (на рукоятке) ---
+	var right_hand = Node3D.new()
+	right_hand.position = Vector3(-0.12, -0.34, 0.32)
+	view_gun.add_child(right_hand)
+	add_box(right_hand, Vector3(0, 0, 0), Vector3(0.2, 0.16, 0.2), glove_mat, false)
+	add_box(right_hand, Vector3(-0.08, 0.04, -0.02), Vector3(0.18, 0.08, 0.12), glove_mat, false)
+	add_box(right_hand, Vector3(0.07, 0.02, -0.02), Vector3(0.12, 0.1, 0.14), glove_mat, false)
+	add_box(right_hand, Vector3(0.03, 0.12, -0.08), Vector3(0.18, 0.06, 0.1), glove_hi, false)
+	var rarm = add_box(right_hand, Vector3(0.25, -0.22, 0.35), Vector3(0.16, 0.18, 0.85), skin_mat, false)
+	rarm.rotation_degrees = Vector3(28, -18, 12)
+	var rsleeve = add_box(right_hand, Vector3(0.52, -0.45, 0.75), Vector3(0.2, 0.22, 0.7), sleeve_mat, false)
+	rsleeve.rotation_degrees = Vector3(28, -18, 12)
+
+	# --- ЛЕВАЯ РУКА (на цевье) ---
+	var left_hand = Node3D.new()
+	left_hand.position = Vector3(-0.16, -0.16, -0.6)
+	view_gun.add_child(left_hand)
+	add_box(left_hand, Vector3(0, -0.05, 0), Vector3(0.22, 0.14, 0.24), glove_mat, false)
+	add_box(left_hand, Vector3(0.11, 0.06, 0), Vector3(0.1, 0.18, 0.22), glove_mat, false)
+	add_box(left_hand, Vector3(-0.09, 0.07, 0.02), Vector3(0.08, 0.16, 0.2), glove_hi, false)
+	add_box(left_hand, Vector3(-0.08, 0.13, -0.08), Vector3(0.14, 0.06, 0.12), glove_mat, false)
+	var larm = add_box(left_hand, Vector3(-0.35, -0.32, 0.35), Vector3(0.16, 0.18, 0.9), skin_mat, false)
+	larm.rotation_degrees = Vector3(32, 22, -14)
+	var lsleeve = add_box(left_hand, Vector3(-0.66, -0.62, 0.8), Vector3(0.2, 0.22, 0.75), sleeve_mat, false)
+	lsleeve.rotation_degrees = Vector3(32, 22, -14)
+
+	# --- Вспышка выстрела ---
+	flash_light = OmniLight3D.new()
+	flash_light.light_color = Color(1, 0.82, 0.35)
+	flash_light.light_energy = 0.0
+	flash_light.omni_range = 8.0
+	flash_light.position = Vector3(-0.1, 0.05, -1.4)
+	view_gun.add_child(flash_light)
+
+	flash_mesh = MeshInstance3D.new()
+	var fm = SphereMesh.new()
+	fm.radius = 0.14; fm.height = 0.28
+	flash_mesh.mesh = fm
+	var fmat = StandardMaterial3D.new()
+	fmat.albedo_color = Color(1, 0.9, 0.5)
+	fmat.emission_enabled = true
+	fmat.emission = Color(1, 0.85, 0.35)
+	fmat.emission_energy_multiplier = 3.5
+	fmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	flash_mesh.material_override = fmat
+	flash_mesh.position = Vector3(-0.1, 0.05, -1.45)
+	flash_mesh.visible = false
+	view_gun.add_child(flash_mesh)
+
+# ============================================================
+#  UI
+# ============================================================
+func setup_ui():
+	var layer = CanvasLayer.new()
+	add_child(layer)
+
+	# ============ МЕНЮ ============
+	menu_ui = Control.new()
+	menu_ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(menu_ui)
+
+	var sidebar = ColorRect.new()
+	sidebar.color = Color(0.08, 0.1, 0.13, 0.82)
+	sidebar.size = Vector2(150, 720)
+	menu_ui.add_child(sidebar)
+
+	var nav_items = ["ГЛАВНАЯ", "ПРОФИЛЬ", "ИНВЕНТАРЬ", "СНАРЯЖЕНИЕ", "МАГАЗИН", "РЫНОК", "НАСТРОЙКИ"]
+	for i in nav_items.size():
+		var b = Button.new()
+		b.text = nav_items[i]
+		b.position = Vector2(10, 30 + i * 90)
+		b.size = Vector2(130, 70)
+		b.add_theme_font_size_override("font_size", 14)
+		if i == 0:
+			b.modulate = Color(0.2, 0.7, 0.9)
+		menu_ui.add_child(b)
+
+	menu_ui.add_child(make_menu_card(Vector2(175, 30), Vector2(360, 160), "Kancyna Ambush", "21 наклейка, 5 видов отделки", Color(0.12, 0.14, 0.18, 0.92)))
+	menu_ui.add_child(make_menu_card(Vector2(175, 205), Vector2(360, 150), "SNOWFALL", "День • 0 из 40 • до 28 февраля", Color(0.1, 0.16, 0.24, 0.92)))
+	menu_ui.add_child(make_menu_card(Vector2(175, 370), Vector2(360, 150), "АРСЕНАЛ", "Баланс звёзд: 0 • 0%", Color(0.1, 0.32, 0.16, 0.92)))
+	menu_ui.add_child(make_menu_card(Vector2(175, 535), Vector2(360, 150), "БОЕВОЙ ПРОПУСК", "Уровень 0 • Сезон 2", Color(0.14, 0.15, 0.18, 0.92)))
+
+	var logo = Label.new()
+	logo.text = "COUNTER-STRIKE 2"
+	logo.add_theme_font_size_override("font_size", 34)
+	logo.add_theme_color_override("font_color", Color(1, 0.95, 0.85))
+	logo.position = Vector2(700, 30)
+	menu_ui.add_child(logo)
+
+	var nick = Label.new()
+	nick.text = "player_redb32de19618"
+	nick.add_theme_font_size_override("font_size", 18)
+	nick.position = Vector2(620, 410)
+	menu_ui.add_child(nick)
+
+	var mode_btn = Button.new()
+	mode_btn.text = "КОМАНДНЫЙ БОЙ\nMSK авто • 8 раундов • Dust 2"
+	mode_btn.position = Vector2(880, 490)
+	mode_btn.size = Vector2(380, 90)
+	mode_btn.add_theme_font_size_override("font_size", 18)
+	menu_ui.add_child(mode_btn)
+
+	var start_btn = Button.new()
+	start_btn.text = "Н А Ч А Т Ь"
+	start_btn.position = Vector2(880, 595)
+	start_btn.size = Vector2(380, 105)
+	start_btn.add_theme_font_size_override("font_size", 34)
+	start_btn.modulate = Color(0.35, 0.85, 0.25)
+	start_btn.pressed.connect(on_start_pressed)
+	menu_ui.add_child(start_btn)
+
+	# ============ ЗАГРУЗКА ============
+	loading_ui = Control.new()
+	loading_ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(loading_ui)
+
+	var load_panel = ColorRect.new()
+	load_panel.color = Color(0.55, 0.5, 0.42, 0.78)
+	load_panel.position = Vector2(880, 30)
+	load_panel.size = Vector2(380, 660)
+	loading_ui.add_child(load_panel)
+
+	var map_title = Label.new()
+	map_title.text = "DUST 2"
+	map_title.add_theme_font_size_override("font_size", 44)
+	map_title.position = Vector2(910, 320)
+	loading_ui.add_child(map_title)
+
+	var map_mode = Label.new()
+	map_mode.text = "Командный бой"
+	map_mode.add_theme_font_size_override("font_size", 24)
+	map_mode.add_theme_color_override("font_color", Color(0.3, 0.65, 1))
+	map_mode.position = Vector2(910, 385)
+	loading_ui.add_child(map_mode)
+
+	var map_desc = Label.new()
+	map_desc.text = "Две команды, быстрый раунд.\nЦель T: заложить бомбу на A.\nЦель CT: не дать заложить.\nВсего 8 раундов."
+	map_desc.add_theme_font_size_override("font_size", 16)
+	map_desc.position = Vector2(910, 470)
+	loading_ui.add_child(map_desc)
+
+	var load_txt = Label.new()
+	load_txt.text = "Загрузка оружия и звуков"
+	load_txt.add_theme_font_size_override("font_size", 16)
+	load_txt.position = Vector2(910, 590)
+	loading_ui.add_child(load_txt)
+
+	var bar_bg = ColorRect.new()
+	bar_bg.color = Color(0.2, 0.22, 0.25, 0.9)
+	bar_bg.position = Vector2(910, 625)
+	bar_bg.size = Vector2(310, 12)
+	loading_ui.add_child(bar_bg)
+
+	load_bar = ColorRect.new()
+	load_bar.color = Color(0.2, 0.75, 1.0)
+	load_bar.position = Vector2(910, 625)
+	load_bar.size = Vector2(0, 12)
+	loading_ui.add_child(load_bar)
+
+	var loc_text = Label.new()
+	loc_text.text = "Центр"
+	loc_text.add_theme_font_size_override("font_size", 28)
+	loc_text.position = Vector2(40, 650)
+	loading_ui.add_child(loc_text)
+
+	# ============ HUD ============
+	hud_ui = Control.new()
+	hud_ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(hud_ui)
+
+	var minimap_bg = ColorRect.new()
+	minimap_bg.color = Color(0.1, 0.13, 0.16, 0.78)
+	minimap_bg.position = Vector2(20, 20)
+	minimap_bg.size = Vector2(170, 170)
+	hud_ui.add_child(minimap_bg)
+
+	minimap_player_dot = ColorRect.new()
+	minimap_player_dot.color = Color(1, 0.85, 0.1)
+	minimap_player_dot.position = Vector2(100, 100)
+	minimap_player_dot.size = Vector2(10, 10)
+	hud_ui.add_child(minimap_player_dot)
+
+	loc_label = Label.new()
+	loc_label.text = "T Спавн"
+	loc_label.add_theme_font_size_override("font_size", 14)
+	loc_label.position = Vector2(25, 195)
+	hud_ui.add_child(loc_label)
+
+	money_label = Label.new()
+	money_label.text = "$16000"
+	money_label.add_theme_font_size_override("font_size", 22)
+	money_label.add_theme_color_override("font_color", Color(0.85, 0.95, 0.75))
+	money_label.position = Vector2(25, 220)
+	hud_ui.add_child(money_label)
+
+	var top_bg = ColorRect.new()
+	top_bg.color = Color(0.05, 0.06, 0.08, 0.75)
+	top_bg.position = Vector2(500, 0)
+	top_bg.size = Vector2(280, 75)
+	hud_ui.add_child(top_bg)
+
+	timer_label = Label.new()
+	timer_label.text = "1:45"
+	timer_label.add_theme_font_size_override("font_size", 30)
+	timer_label.position = Vector2(595, 4)
+	hud_ui.add_child(timer_label)
+
+	score_label = Label.new()
+	score_label.text = "0  |  0"
+	score_label.add_theme_font_size_override("font_size", 22)
+	score_label.position = Vector2(590, 42)
+	hud_ui.add_child(score_label)
+
+	round_label = Label.new()
+	round_label.text = "Раунд 1/8"
+	round_label.add_theme_font_size_override("font_size", 14)
+	round_label.position = Vector2(505, 45)
+	hud_ui.add_child(round_label)
+
+	# Классический прицел (4 линии)
+	var cx := 638.0
+	var cy := 360.0
+	var gap := 6.0
+	var len := 8.0
+	var thick := 2.0
+	var cc = Color(0.15, 1, 0.35, 0.95)
+	for d in [
+		[Vector2(cx - gap - len, cy - thick/2), Vector2(len, thick)],
+		[Vector2(cx + gap, cy - thick/2), Vector2(len, thick)],
+		[Vector2(cx - thick/2, cy - gap - len), Vector2(thick, len)],
+		[Vector2(cx - thick/2, cy + gap), Vector2(thick, len)],
+		[Vector2(cx - 1, cy - 1), Vector2(2, 2)]
+	]:
+		var cr = ColorRect.new()
+		cr.color = cc
+		cr.position = d[0]
+		cr.size = d[1]
+		hud_ui.add_child(cr)
+		crosshair_parts.append(cr)
+
+	hp_label = Label.new()
+	hp_label.text = "🛡 100   ❤ 100"
+	hp_label.add_theme_font_size_override("font_size", 26)
+	hp_label.position = Vector2(420, 650)
+	hud_ui.add_child(hp_label)
+
+	ammo_label = Label.new()
+	ammo_label.text = "30 / 90"
+	ammo_label.add_theme_font_size_override("font_size", 28)
+	ammo_label.position = Vector2(760, 650)
+	hud_ui.add_child(ammo_label)
+
+	bomb_hint = Label.new()
+	bomb_hint.text = "💣 ЗАЛОЖИТЕ БОМБУ (кнопка PLANT)"
+	bomb_hint.add_theme_font_size_override("font_size", 20)
+	bomb_hint.add_theme_color_override("font_color", Color(1, 0.5, 0))
+	bomb_hint.position = Vector2(450, 300)
+	bomb_hint.visible = false
+	hud_ui.add_child(bomb_hint)
+
+	planted_label = Label.new()
+	planted_label.text = "💣 БОМБА ЗАЛОЖЕНА!"
+	planted_label.add_theme_font_size_override("font_size", 26)
+	planted_label.add_theme_color_override("font_color", Color(1, 0.2, 0.2))
+	planted_label.position = Vector2(520, 90)
+	planted_label.visible = false
+	hud_ui.add_child(planted_label)
+
+	var fire_btn = Button.new()
+	fire_btn.text = "🔫\nОГОНЬ"
+	fire_btn.position = Vector2(1090, 510)
+	fire_btn.size = Vector2(160, 160)
+	fire_btn.add_theme_font_size_override("font_size", 20)
+	fire_btn.pressed.connect(shoot)
+	hud_ui.add_child(fire_btn)
+
+	var jump_btn = Button.new()
+	jump_btn.text = "ПРЫЖОК"
+	jump_btn.position = Vector2(1100, 360)
+	jump_btn.size = Vector2(130, 130)
+	jump_btn.pressed.connect(jump)
+	hud_ui.add_child(jump_btn)
+
+	var reload_btn = Button.new()
+	reload_btn.text = "R"
+	reload_btn.position = Vector2(970, 510)
+	reload_btn.size = Vector2(95, 95)
+	reload_btn.pressed.connect(reload_weapon)
+	hud_ui.add_child(reload_btn)
+
+	var plant_btn = Button.new()
+	plant_btn.text = "ЗАЛОЖИТЬ"
+	plant_btn.position = Vector2(560, 590)
+	plant_btn.size = Vector2(160, 70)
+	plant_btn.pressed.connect(try_plant_bomb)
+	hud_ui.add_child(plant_btn)
+
+	# ============ END ============
+	end_ui = Control.new()
+	end_ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(end_ui)
+
+	var ebg = ColorRect.new()
+	ebg.color = Color(0, 0, 0, 0.9)
+	ebg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	end_ui.add_child(ebg)
+
+	end_title = Label.new()
+	end_title.add_theme_font_size_override("font_size", 68)
+	end_title.position = Vector2(300, 220)
+	end_title.size = Vector2(680, 100)
+	end_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	end_ui.add_child(end_title)
+
+	end_score = Label.new()
+	end_score.add_theme_font_size_override("font_size", 34)
+	end_score.add_theme_color_override("font_color", Color(1, 0.58, 0))
+	end_score.position = Vector2(400, 340)
+	end_score.size = Vector2(480, 60)
+	end_score.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	end_ui.add_child(end_score)
+
+	var restart = Button.new()
+	restart.text = "В МЕНЮ"
+	restart.position = Vector2(480, 460)
+	restart.size = Vector2(320, 70)
+	restart.add_theme_font_size_override("font_size", 22)
+	restart.pressed.connect(func(): get_tree().reload_current_scene())
+	end_ui.add_child(restart)
+
+func make_menu_card(pos: Vector2, sz: Vector2, title: String, sub: String, col: Color) -> Control:
+	var c = ColorRect.new()
+	c.color = col
+	c.position = pos
+	c.size = sz
+	var t = Label.new()
+	t.text = title
+	t.add_theme_font_size_override("font_size", 20)
+	t.position = Vector2(16, 20)
+	c.add_child(t)
+	var s = Label.new()
+	s.text = sub
+	s.add_theme_font_size_override("font_size", 13)
+	s.add_theme_color_override("font_color", Color(0.75, 0.78, 0.82))
+	s.position = Vector2(16, 60)
+	c.add_child(s)
+	return c
+
+# ============================================================
+#  СОСТОЯНИЯ
+# ============================================================
+func show_state(s: String):
+	state = s
+	menu_ui.visible = s == "menu"
+	loading_ui.visible = s == "loading"
+	hud_ui.visible = s == "playing"
+	end_ui.visible = s == "over"
+	menu_cam.current = s == "menu"
+	load_cam.current = s == "loading"
+	camera.current = s == "playing"
+	view_hands.visible = s == "playing"
+
+func on_start_pressed():
+	show_state("loading")
+	loading_progress = 0.0
+	load_bar.size.x = 0
+
+func start_game():
+	show_state("playing")
+	round_num = 1
+	score_ct = 0
+	score_t = 0
+	start_round()
+
+func start_round():
+	round_active = true
+	current_time = round_time
+	bomb_planted = false
+	bomb_timer = 0.0
+	hp = 100
+	armor = 100
+	ammo = 30
+	reserve = 90
+	has_bomb = true
+	reloading = false
+	reload_timer = 0.0
+	if bomb_node != null:
+		bomb_node.queue_free()
+		bomb_node = null
+
+	player.position = Vector3(0, 1.0, 80)
+	player.velocity = Vector3.ZERO
+	yaw = 0
+	pitch = 0
+	player.rotation.y = 0
+	camera.rotation.x = 0
+	round_label.text = "Раунд %d/%d" % [round_num, total_rounds]
+	bomb_hint.visible = false
+	planted_label.visible = false
+	update_ui()
+
+func update_ui():
+	score_label.text = "%d  |  %d" % [score_ct, score_t]
+	hp_label.text = "🛡 %d   ❤ %d" % [armor, hp]
+	ammo_label.text = "%d / %d" % [ammo, reserve]
+	money_label.text = "$%d" % money
+
+# ============================================================
+#  TOUCH
+# ============================================================
+func _input(event):
+	if state != "playing":
+		return
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			if event.position.x < 430 and event.position.y > 280 and move_id == -1:
+				move_id = event.index
+				move_origin = event.position
+			elif look_id == -1:
+				look_id = event.index
+		else:
+			if event.index == move_id:
+				move_id = -1
+				move_vec = Vector2.ZERO
+			elif event.index == look_id:
+				look_id = -1
+				look_vec = Vector2.ZERO
+	elif event is InputEventScreenDrag:
+		if event.index == move_id:
+			move_vec = ((event.position - move_origin) / 110.0).limit_length(1.0)
+		elif event.index == look_id:
+			look_vec = event.relative
+
+# ============================================================
+#  ПРОЦЕСС
+# ============================================================
+func _process(delta):
+	if state == "menu":
+		if menu_ct:
+			menu_ct.rotation.y += delta * 0.25
+	elif state == "loading":
+		load_angle += delta * 0.22
+		loading_progress += delta / 2.6
+		load_bar.size.x = 310.0 * clamp(loading_progress, 0.0, 1.0)
+		var r = 55.0
+		var cx = 48.0 + cos(load_angle) * r * 0.7
+		var cz = -30.0 + sin(load_angle) * r
+		load_cam.position = Vector3(cx, 46, cz)
+		load_cam.look_at(Vector3(25, 0, 10))
+		if loading_progress >= 1.0:
+			start_game()
+	elif state == "playing" and round_active:
+		# Таймер / бомба
+		if not bomb_planted:
+			current_time -= delta
+			if current_time <= 0:
+				end_round("CT")
+			else:
+				timer_label.text = fmt_time(max(0, current_time))
+		else:
+			bomb_timer -= delta
+			if bomb_timer <= 0:
+				end_round("T")
+			else:
+				timer_label.text = "💣 %d" % int(ceil(bomb_timer))
+
+		var dist = Vector2(player.position.x - 48, player.position.z + 46).length()
+		bomb_hint.visible = has_bomb and not bomb_planted and dist < 7
+
+		update_view_model(delta)
+		update_bots(delta)
+
+		# Миникарта
+		var nx = (player.position.x + 75.0) / 150.0
+		var nz = (player.position.z + 75.0) / 170.0
+		minimap_player_dot.position = Vector2(20 + clamp(nx, 0.0, 1.0) * 170.0 - 5,
+			20 + clamp(nz, 0.0, 1.0) * 170.0 - 5)
+
+# ============================================================
+#  АНИМАЦИЯ РУК И AK-47
+# ============================================================
+func update_view_model(delta):
+	# Плавное затухание отдачи
+	recoil_offset = recoil_offset.lerp(Vector3.ZERO, delta * 9.0)
+	recoil_rot = recoil_rot.lerp(Vector3.ZERO, delta * 9.0)
+
+	# Свободный "свей" от поворота камеры
+	sway = sway.lerp(Vector2.ZERO, delta * 8.0)
+
+	# Покачивание при беге
+	var speed_factor = clamp(Vector2(player.velocity.x, player.velocity.z).length() / 6.5, 0.0, 1.0)
+	bob_time += delta * (3.5 + speed_factor * 8.0)
+	var bob_x = sin(bob_time) * 0.014 * speed_factor
+	var bob_y = abs(cos(bob_time)) * 0.012 * speed_factor
+
+	# Дыхание на месте
+	var idle = sin(Time.get_ticks_msec() * 0.002) * 0.004 * (1.0 - speed_factor)
+
+	# Опускание при перезарядке
+	var reload_dip := 0.0
+	var reload_rot := 0.0
+	if reloading:
+		var p = 1.0 - reload_timer / 1.1 # 0..1
+		reload_dip = -sin(p * PI) * 0.22
+		reload_rot = -sin(p * PI) * 22.0
+
+	# Просадка при приземлении
+	land_dip = lerp(land_dip, 0.0, delta * 8.0)
+
+	# Базовая позиция (низ-право) + всё вместе
+	var base_pos = Vector3(0.28, -0.3, -0.55)
+	view_gun.position = base_pos + recoil_offset + Vector3(bob_x + sway.x, -bob_y + idle + reload_dip - land_dip, 0.0)
+	view_gun.rotation_degrees = Vector3(
+		-2 + rad_to_deg(recoil_rot.x) + reload_rot * 0.35,
+		sway.y * 8.0,
+		rad_to_deg(recoil_rot.z) + reload_rot
+	)
+
+	# Вспышка гаснет
+	flash_light.light_energy = lerp(flash_light.light_energy, 0.0, delta * 30.0)
+	if flash_light.light_energy < 0.05:
+		flash_mesh.visible = false
+
+	# Перезарядка по таймеру
+	if reloading:
+		reload_timer -= delta
+		if reload_timer <= 0.0:
+			reloading = false
+			var need = 30 - ammo
+			var take = min(need, reserve)
+			ammo += take
+			reserve -= take
+			update_ui()
+
+# ============================================================
+#  АНИМАЦИЯ БОТОВ
+# ============================================================
+func update_bots(delta):
+	var now = Time.get_ticks_msec() / 1000.0
+	for bot in bots:
+		var a: Dictionary = bot.get_meta("anim")
+		var node: Node3D = a.node
+		a.t += delta
+
+		# Вздрагивание от попадания
+		if a.flinch > 0.0:
+			a.flinch -= delta
+			var f = clamp(a.flinch / 0.5, 0.0, 1.0)
+			node.position = a.origin + Vector3(randf_range(-0.05, 0.05), 0, randf_range(-0.05, 0.05)) * f
+			node.rotation_degrees.z = sin(a.t * 40.0) * 6.0 * f
+		else:
+			node.position = a.origin
+			node.rotation_degrees.z = 0.0
+
+		# Дыхание/покачивание торса
+		var torso = node.get_node_or_null("Torso")
+		if torso:
+			torso.position.y = sin(a.t * 1.6 + a.phase) * 0.02
+			torso.rotation_degrees.z = sin(a.t * 1.2 + a.phase) * 1.5
+			torso.rotation_degrees.x = sin(a.t * 0.9 + a.phase) * 1.0
+
+		# Голова слегка вертится
+		var head = node.get_node_or_null("Torso/Head")
+		if head:
+			head.rotation_degrees.y = sin(a.t * 0.8 + a.phase) * 25.0
+
+		# Ноги: шаг на месте (лёгкая анимация)
+		var legs = node.get_node_or_null("Legs")
+		if legs:
+			legs.rotation_degrees.z = sin(a.t * 2.2 + a.phase) * 1.2
+
+		# Поворот в сторону игрока, если он близко (< 20 м)
+		var ppos = player.position if player else Vector3.ZERO
+		var dist = node.position.distance_to(ppos)
+		if dist < 20.0 and dist > 0.1:
+			var target_yaw = rad_to_deg(atan2(ppos.x - node.position.x, ppos.z - node.position.z))
+			node.rotation_degrees.y = lerp_angle(deg_to_rad(node.rotation_degrees.y), deg_to_rad(target_yaw), delta * 2.5)
+		else:
+			# медленно возвращается к базовому
+			node.rotation_degrees.y = lerp_angle(deg_to_rad(node.rotation_degrees.y), deg_to_rad(a.base_rot), delta * 0.6)
+
+func fmt_time(s: float) -> String:
+	return "%d:%02d" % [int(s / 60), int(s) % 60]
+
+func _physics_process(delta):
+	if state != "playing" or player == null:
+		return
+
+	yaw -= look_vec.x * 0.003
+	pitch -= look_vec.y * 0.003
+	pitch = clamp(pitch, -1.45, 1.45)
+	player.rotation.y = yaw
+	camera.rotation.x = pitch
+
+	# свэй от поворота
+	sway += look_vec * 0.05
+	sway = sway.limit_length(0.06)
+
+	var dir = Vector3(move_vec.x, 0, move_vec.y)
+	dir = player.transform.basis * dir
+	dir.y = 0
+	player.velocity.x = dir.x * 6.5
+	player.velocity.z = dir.z * 6.5
+
+	var grounded = player.is_on_floor()
+	if not grounded:
+		player.velocity.y -= 20.0 * delta
+	else:
+		player.velocity.y = -1.0
+		if not was_on_floor:
+			land_dip = 0.08
+	was_on_floor = grounded
+
+	player.move_and_slide()
+
+	# Локация
+	if player.position.x > 30 and player.position.z > -20 and player.position.z < 45:
+		loc_label.text = "Проход на «длину»"
+	elif player.position.x > 32 and player.position.z <= -20:
+		loc_label.text = "Точка A"
+	elif player.position.x < -28:
+		loc_label.text = "Туннели B"
+	elif player.position.z > 62:
+		loc_label.text = "T Спавн"
+	elif abs(player.position.x) < 25 and player.position.z > 20:
+		loc_label.text = "Центр / Мид"
+	else:
+		loc_label.text = "Точка B"
+
+# ============================================================
+#  ДЕЙСТВИЯ
+# ============================================================
+func jump():
+	if player and player.is_on_floor():
+		player.velocity.y = 7.5
+
+func shoot():
+	if not round_active or reloading:
+		return
+	var now = Time.get_ticks_msec() / 1000.0
+	if now - last_shot < 0.105:
+		return
+	if ammo <= 0:
+		reload_weapon()
+		return
+	last_shot = now
+	ammo -= 1
+	update_ui()
+
+	# Отдача (AK-47 — сильнее, чем M4)
+	recoil_offset += Vector3(randf_range(-0.01, 0.01), 0.02, 0.09)
+	recoil_rot += Vector3(0.045, randf_range(-0.005, 0.005), randf_range(-0.01, 0.01))
+	pitch += 0.018
+	pitch = clamp(pitch, -1.45, 1.45)
+	yaw += randf_range(-0.004, 0.004)
+
+	# Вспышка
+	flash_light.light_energy = 7.0
+	flash_mesh.visible = true
+	flash_mesh.scale = Vector3.ONE * randf_range(0.8, 1.35)
+	flash_mesh.rotation_degrees.z = randf_range(0, 360)
+
+	# Прицел мигает (расширение)
+	animate_crosshair(1.0)
+
+	# Raycast + реакция бота
+	var space = get_world_3d().direct_space_state
+	var from = camera.global_position
+	var to = from - camera.global_transform.basis.z * 120.0
+	var query = PhysicsRayQueryParameters3D.create(from, to)
+	query.exclude = [player.get_rid()]
+	var result = space.intersect_ray(query)
+	if result:
+		var spark = MeshInstance3D.new()
+		var sph = SphereMesh.new()
+		sph.radius = 0.09; sph.height = 0.18
+		spark.mesh = sph
+		spark.material_override = make_mat(Color(1, 0.9, 0.5))
+		spark.position = result.position
+		add_child(spark)
+		get_tree().create_timer(0.4).timeout.connect(spark.queue_free)
+
+		# Вздрагивание ближайшего бота к точке попадания
+		for bot in bots:
+			var a: Dictionary = bot.get_meta("anim")
+			if bot.position.distance_to(result.position) < 4.0:
+				a.flinch = 0.5
+
+func animate_crosshair(strength: float):
+	for cr in crosshair_parts:
+		if cr == null:
+			continue
+		# Просто расширяем на время — вернём визуально через 0.1с
+		cr.set_meta("base_pos", cr.position)
+	# Упрощённо: через таймер вернуть
+	await get_tree().create_timer(0.08).timeout
+	pass
+
+func reload_weapon():
+	if reloading or reserve <= 0 or ammo >= 30:
+		return
+	reloading = true
+	reload_timer = 1.1
+
+func try_plant_bomb():
+	if not has_bomb or bomb_planted or not round_active:
+		return
+	var dist = Vector2(player.position.x - 48, player.position.z + 46).length()
+	if dist < 7:
+		bomb_planted = true
+		bomb_timer = 40.0
+		has_bomb = false
+		planted_label.visible = true
+		bomb_hint.visible = false
+		bomb_node = Node3D.new()
+		bomb_node.position = Vector3(player.position.x, 0.15, player.position.z)
+		var bm = MeshInstance3D.new()
+		var box = BoxMesh.new()
+		box.size = Vector3(0.5, 0.2, 0.3)
+		bm.mesh = box
+		bm.material_override = make_mat(Color(0.1, 0.1, 0.1))
+		bomb_node.add_child(bm)
+		var l = OmniLight3D.new()
+		l.light_color = Color(1, 0, 0)
+		l.light_energy = 3.0
+		l.omni_range = 6.0
+		bomb_node.add_child(l)
+		add_child(bomb_node)
+
+func end_round(winner: String):
+	if not round_active:
+		return
+	round_active = false
+	if winner == "CT":
+		score_ct += 1
+	else:
+		score_t += 1
+	update_ui()
+	if round_num >= total_rounds:
+		await get_tree().create_timer(1.4).timeout
+		end_game()
+	else:
+		round_num += 1
+		await get_tree().create_timer(1.8).timeout
+		start_round()
+
+func end_game():
+	show_state("over")
+	var win = score_t > score_ct
+	end_title.text = "ПОБЕДА T" if win else "ПОБЕДА CT"
+	end_title.add_theme_color_override("font_color", Color(1, 0.58, 0) if win else Color(0, 0.66, 1))
+	end_score.text = "CT %d : %d T" % [score_ct, score_t]
