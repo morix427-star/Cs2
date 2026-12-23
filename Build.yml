@@ -1,4 +1,4 @@
-name: Build Android APK
+name: 
 
 on:
   push:
@@ -20,11 +20,11 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android tools
+      - name: Install Android build tools
         run: |
           sdkmanager "platform-tools" "platforms;android-33" "build-tools;33.0.2"
 
-      - name: Generate debug keystore
+      - name: Create debug keystore
         run: |
           mkdir -p ~/.android
           keytool -genkey -v -keystore ~/.android/debug.keystore \
@@ -32,7 +32,7 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Configure Godot Editor settings
+      - name: Godot editor settings
         run: |
           mkdir -p ~/.config/godot
           cat > ~/.config/godot/editor_settings-4.tres << EOF
@@ -41,7 +41,7 @@ jobs:
           [resource]
           export/android/android_sdk_path = "$ANDROID_HOME"
           export/android/java_sdk_path = "$JAVA_HOME"
-          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore = "/home/runner/.android/debug.keystore"
           export/android/debug_keystore_user = "androiddebugkey"
           export/android/debug_keystore_pass = "android"
           EOF
@@ -53,7 +53,7 @@ jobs:
           chmod +x Godot_v4.2.2-stable_linux.x86_64
           mv Godot_v4.2.2-stable_linux.x86_64 godot
 
-      - name: Download export templates
+      - name: Download Godot export templates
         run: |
           wget -q https://github.com/godotengine/godot/releases/download/4.2.2-stable/Godot_v4.2.2-stable_export_templates.tpz
           mkdir -p ~/.local/share/godot/export_templates/4.2.2.stable
@@ -63,7 +63,7 @@ jobs:
       - name: Import project
         run: ./godot --headless --path . --import || true
 
-      - name: Build APK
+      - name: Export APK
         run: |
           mkdir -p build
           ./godot --headless --path . --export-debug "Android" build/cs2clone.apk
